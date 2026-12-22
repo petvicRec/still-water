@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Still Water</title>
+<meta name="description" content="A disc of five thousand columns that behaves like water.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3l11.3 6.5v13L16 29 4.7 22.5v-13z' fill='%23f0532d'/%3E%3C/svg%3E">
+<style>
+  :root { --bg: #dce3e6; --ink: #17242b; --soft: #4d5f68; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e161a; --ink: #e6edef; --soft: #90a2aa; }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); }
+  body { font: 400 15px/1.45 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; cursor: crosshair;
+  }
+  main {
+    position: fixed; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: max(28px, env(safe-area-inset-top)) max(28px, env(safe-area-inset-right))
+             max(28px, env(safe-area-inset-bottom)) max(28px, env(safe-area-inset-left));
+  }
+  h1 { font-size: 22px; font-weight: 500; letter-spacing: -0.01em; }
+  p { color: var(--soft); max-width: 30ch; }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="A floating disc of columns rippling like water"></canvas>
+<main>
+  <h1>Still Water</h1>
+  <p id="hint">Move to stir it. Press to drop a stone.</p>
+</main>
+
+<script>
+(() => {
+  const canvas = document.getElementById('scene');
+  const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+  if (!gl) {
+    document.getElementById('hint').textContent =
+      'This page needs WebGL 2, which this browser has turned off.';
+    return;
+  }
+
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const dark = matchMedia('(prefers-color-scheme: dark)');
+
+  /* ---------- Cells: a hexagonal grid trimmed to a circle ---------- */
+
+  const RADIUS = 10, STEP = 0.262;
+  const DIRS = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
+  const index = new Map(), cells = [];
+  const reach = Math.ceil(RADIUS / STEP * 1.2);
+  for (let r = -reach; r <= reach; r++) {
+    for (let q = -reach; q <= reach; q++) {
+      const x = STEP * (q + r / 2), z = STEP * r * Math.sqrt(3) / 2;
+      if (x * x + z * z > RADIUS * RADIUS) continue;
+      index.set(q + ',' + r, cells.length);
+      cells.push({ q, r, x, z });
+    }
+  }
+  const N = cells.length;
+  const near = new Int32Array(N * 6);          // neighbour indices, -1 at the rim
+  const place = new Float32Array(N * 3);       // x, z, column length
+  cells.forEach((c, i) => {
+    DIRS.forEach(([dq, dr], k) => {
+      near[i * 6 + k] = index.get((c.q + dq) + ',' + (c.r + dr)) ?? -1;
+    });
+    const d = Math.min(1, Math.hypot(c.x, c.z) / RADIUS);
+    place.set([c.x, c.z, 0.7 + 2.6 * Math.sqrt(1 - d * d)], i * 3);
+  });
+
+  /* ---------- Water: a damped wave equation solved on the grid ---------- */
+
+  const h = new Float32Array(N), v = new Float32Array(N), shown = new Float32Array(N);
+  const live = new Float32Array(N * 7);        // own height, then six neighbours
+
+  function push(x, z, strength, width) {
+    const s = 1 / (2 * width * width);
+    for (let i = 0; i < N; i++) {
+      const dx = place[i * 3] - x, dz = place[i * 3 + 1] - z;
+      const d2 = (dx * dx + dz * dz) * s;
+      if (d2 < 8) v[i] -= strength * Math.exp(-d2);
+    }
+  }
+
+  function stepWater() {
+    let mean = 0;
+    for (let i = 0; i < N; i++) {
+      let sum = 0;
+      for (let k = 0; k < 6; k++) {
+        const n = near[i * 6 + k];
+        sum += n < 0 ? h[i] : h[n];
+      }
+      v[i] = (v[i] + 0.25 * (sum / 6 - h[i]) - 0.0003 * h[i]) * 0.991;
+      mean += v[i];
+    }
+    mean /= N;                                 // keep the volume constant
+    for (let i = 0; i < N; i++) {
+      v[i] -= mean;
+      h[i] = Math.max(-2.2, Math.min(2.2, h[i] + v[i]));
+    }
+  }
+
+  function writeHeights(t, intro) {
+    for (let i = 0; i < N; i++) {
+      const x = place[i * 3], z = place[i * 3 + 1];
+      const swell = 0.34 * Math.sin(x * 0.42 + t * 0.7)
+                  + 0.26 * Math.sin(z * 0.55 - t * 0.55 + x * 0.18)
+                  + 0.14 * Math.sin((x - z) * 0.8 + t * 0.9);
+      let y = h[i] + swell;
+      if (intro < 1) {
+        const lag = Math.hypot(x, z) / RADIUS * 0.55;
+        const p = Math.max(0, Math.min(1, (intro - lag) / 0.45));
+        y -= 16 * Math.pow(1 - p, 4);
+      }
+      shown[i] = y;
+    }
+    for (let i = 0; i < N; i++) {
+      live[i * 7] = shown[i];
+      for (let k = 0; k < 6; k++) {
+        const n = near[i * 6 + k];
+        live[i * 7 + 1 + k] = n < 0 ? -99 : shown[n];
+      }
+    }
+  }
+
+  /* ---------- One column: a hexagonal prism with a bevelled top ---------- */
+
+  const mesh = [];                             // x, z, level, nx, ny, nz, face
+  const OUT = STEP / Math.sqrt(3) * 0.955, INN = OUT * 0.84;
+  const corner = (k, r) => {
+    const a = (k - 0.5) * Math.PI / 3;
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  };
+  for (let k = 0; k < 6; k++) {
+    const a = k * Math.PI / 3, nx = Math.cos(a), nz = Math.sin(a), m = Math.SQRT1_2;
+    const i0 = corner(k, INN), i1 = corner(k + 1, INN);
+    const o0 = corner(k, OUT), o1 = corner(k + 1, OUT);
+    const add = (p, level, n, face) => mesh.push(p[0], p[1], level, ...n, face);
+    const quad = (a0, a1, la, b0, b1, lb, n, f) => {
+      add(a0, la, n, f); add(b0, lb, n, f); add(b1, lb, n, f);
+      add(a0, la, n, f); add(b1, lb, n, f); add(a1, la, n, f);
+    };
+    add([0, 0], 0, [0, 1, 0], -1); add(i0, 0, [0, 1, 0], -1); add(i1, 0, [0, 1, 0], -1);
+    quad(i0, i1, 0, o0, o1, 1, [nx * m, m, nz * m], k);
+    quad(o0, o1, 1, o0, o1, 2, [nx, 0, nz], k);
+  }
+  const VERTS = mesh.length / 7;
+
+  /* ---------- Shaders ---------- */
+
+  const columnVS = `#version 300 es
+  layout(location=0) in vec3 aPos;
+  layout(location=1) in vec3 aNormal;
+  layout(location=2) in float aFace;
+  layout(location=3) in vec3 aPlace;
+  layout(location=4) in float aH;
+  layout(location=5) in vec3 aNa;
+  layout(location=6) in vec3 aNb;
+  uniform mat4 uView;
+  out vec3 vWorld; out vec3 vNormal; out float vTop; out float vWall; out float vOpen;
+  void main() {
+    float y = aH;
+    if (aPos.z > 0.5) y -= 0.022;
+    if (aPos.z > 1.5) y = aH - aPlace.z;
+    vec3 na = mix(aNa, vec3(aH), lessThan(aNa, vec3(-90.)));
+    vec3 nb = mix(aNb, vec3(aH), lessThan(aNb, vec3(-90.)));
+    float gx = (na.x - nb.x) + .5 * (na.y - na.z - nb.y + nb.z);
+    float gz = .866 * (na.y + na.z - nb.y - nb.z);
+    vec3 slope = normalize(vec3(-gx, 1.5, -gz));
+    vNormal = aFace < -.5 ? slope : aNormal;
+    int f = int(aFace + .5);
+    vWall = aFace < -.5 ? -99. : (f < 3 ? aNa[f] : aNb[f - 3]);
+    vOpen = (na.x + na.y + na.z + nb.x + nb.y + nb.z) / 6. - aH;
+    vTop = aH;
+    vWorld = vec3(aPos.x + aPlace.x, y, aPos.y + aPlace.y);
+    gl_Position = uView * vec4(vWorld, 1.);
+  }`;
+
+  const columnFS = `#version 300 es
+  precision highp float;
+  in vec3 vWorld; in vec3 vNormal; in float vTop; in float vWall; in float vOpen;
+  uniform vec3 uEye, uLow, uMid, uHigh, uSky, uGround;
+  uniform float uGain;
+  out vec4 color;
+  void main() {
+    vec3 n = normalize(vNormal);
+    vec3 toEye = normalize(uEye - vWorld);
+    vec3 light = normalize(vec3(-.55, .9, .25));
+    vec3 base = mix(uLow, uMid, smoothstep(-.95, .12, vTop));
+    base = mix(base, uHigh, smoothstep(.26, .82, vTop));
+    float sun = max(dot(n, light), 0.);
+    vec3 amb = mix(uGround, uSky, n.y * .5 + .5);
+    float buried = exp(-max(vWall - vWorld.y, 0.) * 5.);
+    float hollow = clamp(1. - vOpen * 1.6, .55, 1.12);
+    float under = smoothstep(-4.2, .2, vWorld.y - vTop + 1.1);
+    float gloss = pow(max(dot(n, normalize(light + toEye)), 0.), 48.) * .3;
+    vec3 c = base * (amb + sun * uGain) * hollow * mix(.12, 1., buried) * mix(.55, 1., under);
+    c += gloss * buried;
+    color = vec4(pow(clamp(c, 0., 1.), vec3(1. / 2.2)), 1.);
+  }`;
+
+  const shadowVS = `#version 300 es
+  uniform mat4 uView; out vec2 p;
+  void main() {
+    p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.;
+    gl_Position = uView * vec4(p.x * 17. + 2.2, -5.4, p.y * 17. - 1., 1.);
+  }`;
+  const shadowFS = `#version 300 es
+  precision highp float;
+  in vec2 p; uniform float uShade; out vec4 color;
+  void main() {
+    float d = length(p);
+    float a = uShade * pow(1. - smoothstep(0., 1., d), 1.4);
+    a += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - .5) / 255.;
+    color = vec4(.03, .08, .11, max(a, 0.));
+  }`;
+
+  function program(vs, fs) {
+    const p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {};
+    for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+      const name = gl.getActiveUniform(p, i).name;
+      u[name] = gl.getUniformLocation(p, name);
+    }
+    return { p, u };
+  }
+  const column = program(columnVS, columnFS), shadow = program(shadowVS, shadowFS);
+
+  const vao = gl.createVertexArray(), empty = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  function buffer(data, usage, stride, attrs, divisor) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    for (const [loc, size, offset] of attrs) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride * 4, offset * 4);
+      gl.vertexAttribDivisor(loc, divisor);
+    }
+    return b;
+  }
+  buffer(new Float32Array(mesh), gl.STATIC_DRAW, 7, [[0, 3, 0], [1, 3, 3], [2, 1, 6]], 0);
+  buffer(place, gl.STATIC_DRAW, 3, [[3, 3, 0]], 1);
+  const liveBuffer = buffer(live, gl.DYNAMIC_DRAW, 7, [[4, 1, 0], [5, 3, 1], [6, 3, 4]], 1);
+
+  /* ---------- Colour ---------- */
+
+  const linear = hex => [1, 3, 5].map(i => Math.pow(parseInt(hex.slice(i, i + 2), 16) / 255, 2.2));
+  const plain = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const LIGHT = { bg: '#dce3e6', low: '#0f5570', mid: '#e6ecec', high: '#ee4317',
+                  sky: [.38, .43, .48], ground: [.17, .21, .25], gain: .62, shade: .42 };
+  const DARK  = { bg: '#0e161a', low: '#0f4354', mid: '#b9c8cd', high: '#ff5c33',
+                  sky: [.2, .25, .3], ground: [.05, .07, .09], gain: .7, shade: .6 };
+
+  /* ---------- Camera ---------- */
+
+  const TAN = Math.tan(14 * Math.PI / 180);
+  let eye = [0, 0, 1], right = [1, 0, 0], up = [0, 1, 0], ahead = [0, 0, -1], aspect = 1;
+  const view = new Float32Array(16);
+
+  function aim(azimuth, elevation) {
+    const dist = Math.max(10 / TAN, 12.6 / (TAN * aspect));
+    const ce = Math.cos(elevation), se = Math.sin(elevation);
+    const ca = Math.cos(azimuth), sa = Math.sin(azimuth);
+    const back = [ce * sa, se, ce * ca];
+    ahead = back.map(n => -n);
+    right = [ca, 0, -sa];
+    up = [-se * sa, ce, -se * ca];
+    eye = [back[0] * dist, back[1] * dist - 0.9, back[2] * dist];
+    const dot = a => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
+    const n = dist * 0.3, f = dist * 2.2;
+    const sx = 1 / (TAN * aspect), sy = 1 / TAN, A = (f + n) / (n - f), B = 2 * f * n / (n - f);
+    for (let i = 0; i < 3; i++) {
+      view[i * 4] = right[i] * sx;
+      view[i * 4 + 1] = up[i] * sy;
+      view[i * 4 + 2] = back[i] * A;
+      view[i * 4 + 3] = -back[i];
+    }
+    view[12] = -dot(right) * sx;
+    view[13] = -dot(up) * sy;
+    view[14] = -dot(back) * A + B;
+    view[15] = dot(back);
+  }
+
+  function onWater(cx, cy) {                   // screen point → point on the surface
+    const px = (cx / innerWidth * 2 - 1) * TAN * aspect, py = (1 - cy / innerHeight * 2) * TAN;
+    const d = [0, 1, 2].map(i => ahead[i] + right[i] * px + up[i] * py);
+    if (d[1] >= -1e-4) return null;
+    const s = -eye[1] / d[1], x = eye[0] + d[0] * s, z = eye[2] + d[2] * s;
+    return Math.hypot(x, z) < RADIUS + 0.6 ? [x, z] : null;
+  }
+
+  /* ---------- Input ---------- */
+
+  let last = null, stir = null, touched = -1e9;
+  canvas.addEventListener('pointermove', e => {
+    const p = onWater(e.clientX, e.clientY);
+    if (p && last) {
+      const speed = Math.min(1, Math.hypot(p[0] - last[0], p[1] - last[1]) * 1.6);
+      stir = { x: p[0], z: p[1], power: Math.max(stir ? stir.power : 0, speed) };
+    }
+    last = p;
+    touched = performance.now();
+  });
+  canvas.addEventListener('pointerdown', e => {
+    const p = onWater(e.clientX, e.clientY);
+    if (p) push(p[0], p[1], 0.17, 0.7);
+    last = p;
+    touched = performance.now();
+  });
+  canvas.addEventListener('pointerleave', () => { last = null; });
+
+  function resize() {
+    const ratio = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.round(innerWidth * ratio);
+    canvas.height = Math.round(innerHeight * ratio);
+    aspect = innerWidth / innerHeight;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  /* ---------- Loop ---------- */
+
+  let before = performance.now(), clock = 0, debt = 0, nextDrop = 2.6;
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - before) / 1000);
+    before = now;
+    const still = calm.matches;
+    clock += dt;
+
+    if (!still && clock > nextDrop) {          // left alone, it keeps itself company
+      if (now - touched > 3500) {
+        const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * 7;
+        push(Math.cos(a) * r, Math.sin(a) * r, 0.13, 0.75);
+      }
+      nextDrop = clock + 3 + Math.random() * 2.5;
+    }
+
+    debt += dt;
+    while (debt > 1 / 90) {
+      if (stir) {
+        push(stir.x, stir.z, 0.03 * stir.power, 0.55);
+        stir.power *= 0.86;
+        if (stir.power < 0.02) stir = null;
+      }
+      stepWater();
+      debt -= 1 / 90;
+    }
+
+    const t = still ? 0 : clock;
+    writeHeights(t, still ? 1 : clock / 2.4);
+    aim(0.5 + t * 0.06, 0.56 + 0.05 * Math.sin(t * 0.17));
+
+    const look = dark.matches ? DARK : LIGHT;
+    gl.clearColor(...plain(look.bg), 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.useProgram(shadow.p);
+    gl.bindVertexArray(empty);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniformMatrix4fv(shadow.u.uView, false, view);
+    gl.uniform1f(shadow.u.uShade, look.shade * (still ? 1 : Math.min(1, clock / 2.4)));
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.useProgram(column.p);
+    gl.bindVertexArray(vao);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.bindBuffer(gl.ARRAY_BUFFER, liveBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, live);
+    gl.uniformMatrix4fv(column.u.uView, false, view);
+    gl.uniform3fv(column.u.uEye, eye);
+    gl.uniform3fv(column.u.uLow, linear(look.low));
+    gl.uniform3fv(column.u.uMid, linear(look.mid));
+    gl.uniform3fv(column.u.uHigh, linear(look.high));
+    gl.uniform3fv(column.u.uSky, look.sky);
+    gl.uniform3fv(column.u.uGround, look.ground);
+    gl.uniform1f(column.u.uGain, look.gain);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, VERTS, N);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
